@@ -51,7 +51,7 @@ Deno.serve(async (req: Request) => {
       headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
       body: JSON.stringify({
         model: MODELOS[tier],
-        max_tokens: tier === "quick" ? 1024 : 8192,
+        max_tokens: tier === "quick" ? 4096 : 16000,
         ...(body.json ? { system: "Tu respuesta va a ser leída por un programa: respondé solo con JSON válido, sin texto antes ni después." } : {}),
         messages,
       }),

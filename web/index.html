@@ -1066,43 +1066,99 @@ function vConc(){
   h+=`<section class="row" style="justify-content:space-between"><span class="muted" style="font-size:.84rem">Extracto: ${esc(doc.archivo||"")} · del ${fechaTxt(r.desde)} al ${fechaTxt(r.hasta)}${ign?` · ${ign} ignorados (<a href="#" data-act="concdesign">volver a mostrar</a>)`:""}</span><span class="row" style="gap:8px"><button class="btn sm" data-act="concnuevo">Subir otro extracto</button><button class="btn sm danger" data-act="concborrar">${S.concConf?"¿Borrar?":"Borrar"}</button></span></section>`;
   return h;
 }
-async function sheetToText(file){
+async function sheetToCSV(file){
   if(!window.XLSX) await loadScript("https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js");
   const wb=XLSX.read(new Uint8Array(await file.arrayBuffer()),{type:"array",cellDates:true});
-  return wb.SheetNames.map(n=>"--- Hoja "+n+" ---\n"+XLSX.utils.sheet_to_csv(wb.Sheets[n],{FS:" | ",blankrows:false,dateNF:"dd/mm/yyyy"})).join("\n");
+  return wb.SheetNames.map(n=>XLSX.utils.sheet_to_csv(wb.Sheets[n],{blankrows:false,dateNF:"dd/mm/yyyy"})).join("\n");
+}
+// Lee una tabla CSV respetando comillas
+function filasCSV(txt){ const sep=[",",";","\t","|"].map(s=>[s,(txt.split("\n")[0]||"").split(s).length]).sort((a,b)=>b[1]-a[1])[0][0];
+  const out=[]; let fila=[], campo="", q=false;
+  for(let i=0;i<txt.length;i++){ const ch=txt[i];
+    if(q){ if(ch==='"'){ if(txt[i+1]==='"'){ campo+='"'; i++; } else q=false; } else campo+=ch; }
+    else if(ch==='"') q=true; else if(ch===sep){ fila.push(campo); campo=""; } else if(ch==="\n"){ fila.push(campo); out.push(fila); fila=[]; campo=""; } else if(ch!=="\r") campo+=ch; }
+  if(campo||fila.length){ fila.push(campo); out.push(fila); } return out.map(f=>f.map(c=>c.trim())); }
+const fechaDeTexto=v=>{ const s=String(v||"").trim(); if(/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0,10); const m=s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})/); return m?(m[3].length===2?"20"+m[3]:m[3])+"-"+m[2].padStart(2,"0")+"-"+m[1].padStart(2,"0"):null; };
+const numDeTexto=v=>{ const s=String(v||"").replace(/\$|US\$|ARS|\s/g,""); if(!s) return null; const n=parseNum(s); return isNaN(n)?null:n; };
+// Extracto en tabla (CSV o Excel del banco): se lee sin IA, así no hay límite de largo
+function leerTablaExtracto(txt){
+  const filas=filasCSV(txt); const hi=filas.findIndex(f=>{ const n=f.map(norm); return n.some(c=>/^fecha/.test(c))&&n.some(c=>/monto|importe|debito|credito/.test(c)); });
+  if(hi<0) return null; const h=filas[hi].map(norm); const col=re=>h.findIndex(c=>re.test(c));
+  const cF=col(/^fecha/), cD=col(/concepto|descrip|detalle|movimiento|referencia/), cM=col(/monto|importe/), cDb=col(/debito/), cCr=col(/credito/), cS=col(/saldo/);
+  const ls=[];
+  for(const f of filas.slice(hi+1)){ const fe=fechaDeTexto(f[cF]); if(!fe) continue;
+    let m=cM>=0?numDeTexto(f[cM]):((numDeTexto(f[cCr])||0)-Math.abs(numDeTexto(f[cDb])||0)); if(!m) continue;
+    ls.push({f:fe,d:(cD>=0?f[cD]:"").slice(0,80),m:Math.round(m*100)/100,saldo:cS>=0?numDeTexto(f[cS]):null}); }
+  if(!ls.length) return null;
+  const desc=ls.length>1&&ls[0].f>ls[ls.length-1].f; const orden=desc?[...ls].reverse():ls;
+  const pri=orden[0], ult=orden[orden.length-1];
+  return {lineas:orden,desde:pri.f,hasta:ult.f,saldo_final:ult.saldo,saldo_inicial:pri.saldo!=null?Math.round((pri.saldo-pri.m)*100)/100:null};
+}
+// Lo que se reconoce sin IA en los extractos de bancos argentinos
+function tipoConocido(d,cta){ const n=norm(d); const ctas=cfg().cuentas;
+  const tarj=(re)=>{ const k=ctas.find(c=>c.tipo==="tarjeta"&&re.test(norm(c.nombre))); return k?k.id:null; };
+  if(/rendimiento|intereses capitalizados|interes ganado/.test(n)) return {tipo:"i",cat:"Intereses",sub:""};
+  if(/haberes|sueldo/.test(n)) return {tipo:"i",cat:"Sueldo",sub:""};
+  if(/pago prestamo|debito pago prestamos|cuota prestamo/.test(n)) return {tipo:"h"};
+  if(/res\.? ?visa|pago visa|tot\.? ?res\.? ?visa/.test(n)) return {tipo:"x",otra:tarj(/visa/)};
+  if(/tot\.? ?mc|master|res\.? ?mc/.test(n)) return {tipo:"x",otra:tarj(/master/)};
+  if(/ley 25413|imp\.? ?deb|imp\.? ?cred|iibb|percep/.test(n)) return {tipo:"g",cat:"Bancos y trámites",sub:"Impuestos y percepciones"};
+  if(/comision|mantenimiento cuenta|iva com/.test(n)) return {tipo:"g",cat:"Bancos y trámites",sub:"Comisiones bancarias"};
+  if(/mismo tit|entre cuentas propias/.test(n)) return {tipo:"x",otra:null};
+  return null;
 }
 async function procesarExtracto(file){
   const cta=S.concCta, ym=S.concMes||todayISO().slice(0,7);
   S.concEst={estado:"leyendo",archivo:file.name}; render();
   try{
-    let text="", images=[]; const lim=await sample.limits().catch(()=>null);
-    if(/pdf$/i.test(file.type)||/\.pdf$/i.test(file.name)){ const r=await pdfToText(file); text=r.text; if(text.replace(/\s|---|Página \d+/g,"").length<150){ if(!lim||!lim.images) throw new Error("El PDF parece escaneado y esta vista no puede mandar imágenes."); images=await pagesToImages(r.pages,5); text=""; } }
-    else if(/\.(xlsx|xls)$/i.test(file.name)||/sheet|excel/i.test(file.type)) text=await sheetToText(file);
-    else if(/\.csv$/i.test(file.name)||/csv|text\/plain/.test(file.type)) text=await file.text();
+    const c=cfg(); let base=null, text="", images=[]; const lim=await sample.limits().catch(()=>null);
+    if(/\.(xlsx|xls)$/i.test(file.name)||/sheet|excel/i.test(file.type)) base=leerTablaExtracto(await sheetToCSV(file));
+    else if(/\.csv$/i.test(file.name)||/csv|text\/plain/.test(file.type)) base=leerTablaExtracto(await file.text());
+    else if(/pdf$/i.test(file.type)||/\.pdf$/i.test(file.name)){ const r=await pdfToText(file); text=r.text; if(text.replace(/\s|---|Página \d+/g,"").length<150){ if(!lim||!lim.images) throw new Error("El PDF parece escaneado y esta vista no puede mandar imágenes."); images=await pagesToImages(r.pages,5); text=""; } }
     else if(file.type.startsWith("image/")){ if(!lim||!lim.images) throw new Error("Esta vista no puede mandar imágenes. Subí el PDF o el Excel."); images=[await achicarFoto(file)]; }
     else throw new Error("Subí el extracto en PDF, Excel, CSV o foto.");
-    const c=cfg(); const otras=cuentas(false).filter(k=>k.id!==cta).map(k=>`${k.id} = ${k.nombre}`).join("; ");
-    const prompt=`Este es el extracto o resumen de movimientos de la cuenta "${cuentaNombre(cta)}" de un usuario argentino, para el mes ${MES_L[+ym.slice(5)-1]} ${ym.slice(0,4)}.
-Extraé TODOS los movimientos y respondé SOLO con un objeto JSON válido, sin texto antes ni después y sin bloques de código, con esta forma:
-{"desde":"2026-11-01","hasta":"2026-11-30","saldo_inicial":123456.78,"saldo_final":98765.43,"lineas":[{"f":"2026-11-03","d":"COMPRA DEBITO COTO 112","m":-45230.5,"tipo":"g","cat":"Supermercado","sub":"Súper y almacén","otra":null}]}
-Reglas:
-- m: importe con signo, como número con punto decimal: negativo si salió plata de la cuenta (débito, compra, pago, transferencia enviada, impuesto, comisión), positivo si entró (crédito, sueldo, transferencia recibida, reintegro, intereses).
-- f: fecha del movimiento YYYY-MM-DD. d: la descripción tal como figura, corta.
-- desde/hasta: el período del extracto. saldo_inicial/saldo_final: los saldos que figuren; si no figuran, null.
-- tipo: "g" gasto, "i" ingreso, "x" transferencia entre cuentas propias del usuario o pago del resumen de su tarjeta, "v" envío de plata a su broker de inversiones, "h" cuota de su préstamo hipotecario. Para "x" y "v" poné en "otra" el id de la otra cuenta si se reconoce (si no, null). Cuentas del usuario: ${otras}.
-- cat y sub (solo para "g" e "i"): elegí EXACTAMENTE de estas listas. Gastos: ${JSON.stringify(c.cats.gasto)}. Ingresos: ${JSON.stringify(Object.keys(c.cats.ingreso))} (sub vacío). Impuestos como "Ley 25413", "IIBB" o "Percepción" van a "Bancos y trámites" › "Impuestos y percepciones"; comisiones y mantenimiento a "Comisiones bancarias".
-- No inventes movimientos ni dupliques. No incluyas líneas de saldo ni subtotales.
-${text?`Contenido del extracto:\n<<<\n${text.slice(0,60000)}\n>>>`:"El extracto está en las imágenes adjuntas."}`;
-    const res=await sample.json(prompt,{modelTier:"default",...(images.length?{images}:{})});
-    const ls=Array.isArray(res&&res.lineas)?res.lineas:null; if(!ls||!ls.length) throw new Error("No encontré movimientos en ese archivo. ¿Es el extracto de la cuenta?");
-    const fISO=v=>{ if(!v) return null; if(/^\d{4}-\d{2}-\d{2}$/.test(v)) return v; const m=String(v).match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})/); return m?(m[3].length===2?"20"+m[3]:m[3])+"-"+m[2].padStart(2,"0")+"-"+m[1].padStart(2,"0"):null; };
-    const num=v=>v==null?null:typeof v==="number"?v:(n=>isNaN(n)?null:n)(parseNum(v));
-    const lineas=ls.map(l=>({k:uid()+Math.random().toString(36).slice(2,4),f:fISO(l.f),d:String(l.d||"").slice(0,80),m:num(l.m),tipo:["g","i","x","v","h"].includes(l.tipo)?l.tipo:null,cat:l.cat||"",sub:l.sub||"",otra:l.otra&&cuentas(true).some(k=>k.id===l.otra)?l.otra:null})).filter(l=>l.f&&l.m);
-    for(const l of lineas){ if(!l.tipo) l.tipo=l.m<0?"g":"i"; if(l.tipo==="g"&&l.m>0) l.tipo="i"; if(l.tipo==="i"&&l.m<0) l.tipo="g";
-      const rg=S.reglas&&S.reglas[merchantKey(l.d)]; if(rg&&l.tipo==="g"){ l.cat=rg.cat; l.sub=rg.sub; } }
-    const doc={cta,ym,archivo:file.name,cargado:todayISO(),desde:fISO(res.desde)||lineas.reduce((a,l)=>l.f<a?l.f:a,"9999"),hasta:fISO(res.hasta)||lineas.reduce((a,l)=>l.f>a?l.f:a,""),saldo_inicial:num(res.saldo_inicial),saldo_final:num(res.saldo_final),lineas,ignorados:{}};
+    const otras=cuentas(false).filter(k=>k.id!==cta).map(k=>`${k.id} = ${k.nombre}`).join("; ");
+    const pedir=async(prompt,opt)=>{ try{ return await sample.json(prompt,{modelTier:"quick",...opt}); }catch(e){ if(!e||e.code!=="invalid_json") throw e; return await sample.json(prompt,{modelTier:"default",...opt}); } };
+    if(!base){
+      if(!text&&!images.length) throw new Error("No reconocí las columnas del archivo. Probá con el PDF o el Excel del banco.");
+      // PDF o foto: la IA saca los movimientos en formato compacto, por partes si es largo
+      const partes=[]; if(text){ for(let i=0;i<text.length;i+=15000) partes.push(text.slice(i,i+15000)); } else partes.push("");
+      base={lineas:[],desde:null,hasta:null,saldo_inicial:null,saldo_final:null};
+      for(const [ix,p] of partes.entries()){
+        const r=await pedir(`Este es ${partes.length>1?"un tramo ("+(ix+1)+" de "+partes.length+") de ":""}el extracto de la cuenta "${cuentaNombre(cta)}" de un usuario argentino (${MES_L[+ym.slice(5)-1]} ${ym.slice(0,4)}).
+Respondé SOLO con JSON válido, sin texto ni bloques de código: {"desde":"YYYY-MM-DD"|null,"hasta":"YYYY-MM-DD"|null,"saldo_inicial":num|null,"saldo_final":num|null,"l":[["2026-11-03","COMPRA COTO",-45230.5],...]}
+Cada elemento de "l" es [fecha YYYY-MM-DD, descripción corta, importe con signo (negativo si salió plata, positivo si entró)]. Incluí todos los movimientos de este tramo; no incluyas saldos ni subtotales.
+${p?`<<<\n${p}\n>>>`:"El extracto está en las imágenes adjuntas."}`,images.length?{images}:{});
+        for(const x of (r&&r.l)||[]){ const fe=fechaDeTexto(x[0]), m=numDeTexto(x[2]); if(fe&&m) base.lineas.push({f:fe,d:String(x[1]||"").slice(0,80),m}); }
+        if(r){ base.desde=base.desde||fechaDeTexto(r.desde); base.hasta=fechaDeTexto(r.hasta)||base.hasta; if(base.saldo_inicial==null) base.saldo_inicial=numDeTexto(r.saldo_inicial); if(r.saldo_final!=null) base.saldo_final=numDeTexto(r.saldo_final); }
+      }
+      if(!base.lineas.length) throw new Error("No encontré movimientos en ese archivo. ¿Es el extracto de la cuenta?");
+      base.lineas.sort((a,b)=>a.f.localeCompare(b.f));
+    }
+    // Los rendimientos diarios van juntos en una sola línea por mes
+    const rend=base.lineas.filter(l=>l.m>0&&/rendimiento|intereses capitalizados/.test(norm(l.d)));
+    let lineas=base.lineas.filter(l=>!rend.includes(l));
+    if(rend.length>1){ const tot=Math.round(rend.reduce((a,l)=>a+l.m,0)*100)/100; lineas.push({f:rend[rend.length-1].f,d:"Rendimientos del mes ("+rend.length+")",m:tot}); } else lineas.push(...rend);
+    lineas=lineas.map(l=>({k:uid()+Math.random().toString(36).slice(2,4),f:l.f,d:l.d,m:l.m,tipo:null,cat:"",sub:"",otra:null}));
+    // Primero lo conocido y lo aprendido; lo demás lo clasifica la IA en tandas
+    const resto=[];
+    for(const l of lineas){ const k=tipoConocido(l.d,cta); if(k){ Object.assign(l,k); continue; } const rg=S.reglas&&S.reglas[merchantKey(l.d)]; if(rg&&l.m<0){ Object.assign(l,{tipo:"g",cat:rg.cat,sub:rg.sub}); continue; } resto.push(l); }
+    let sinIA=false;
+    for(let i=0;i<resto.length;i+=40){ const tanda=resto.slice(i,i+40);
+      try{ const r=await pedir(`Clasificá estos movimientos del extracto de "${cuentaNombre(cta)}" de un usuario argentino. Respondé SOLO con JSON válido: {"r":[[n,"g","Supermercado","Súper y almacén",null],...]} con un elemento por movimiento: [número, tipo, categoría, subcategoría, otra cuenta].
+tipo: "g" gasto, "i" ingreso, "x" transferencia entre cuentas propias o pago de su tarjeta, "v" envío a su broker. Para "x"/"v", "otra" es el id de la otra cuenta si se reconoce, si no null; categoría y subcategoría vacías.
+Cuentas del usuario: ${otras}.
+Gastos (categoría → subcategorías): ${JSON.stringify(c.cats.gasto)}. Ingresos: ${JSON.stringify(Object.keys(c.cats.ingreso))} (subcategoría vacía).
+Pistas: PEDIDOSYA es Comida afuera › Delivery (PEDIDOSYA*PLUS es Suscripciones › PedidosYa Plus); YPF, AXION, SHELL o COMBUSTIBLES es Auto › Nafta salvo "TIENDA" (Comida afuera › Al paso); MERPAGO* es una compra por Mercado Pago: clasificala por el comercio.
+Movimientos:
+${tanda.map((l,j)=>`${j} | ${l.f} | ${l.d} | ${l.m}`).join("\n")}`,{});
+        for(const x of (r&&r.r)||[]){ const l=tanda[+x[0]]; if(!l) continue; l.tipo=["g","i","x","v","h"].includes(x[1])?x[1]:null; l.cat=x[2]||""; l.sub=x[3]||""; l.otra=x[4]&&cuentas(true).some(k=>k.id===x[4])?x[4]:null; }
+      }catch(e){ sinIA=true; }
+    }
+    for(const l of lineas){ if(!l.tipo) l.tipo=l.m<0?"g":"i"; if(l.tipo==="g"&&l.m>0) l.tipo="i"; if(l.tipo==="i"&&l.m<0) l.tipo="g"; }
+    const doc={cta,ym,archivo:file.name,cargado:todayISO(),desde:base.desde||lineas.reduce((a,l)=>l.f<a?l.f:a,"9999"),hasta:base.hasta||lineas.reduce((a,l)=>l.f>a?l.f:a,""),saldo_inicial:base.saldo_inicial,saldo_final:base.saldo_final,lineas,ignorados:{}};
     S.concs=Object.assign({},S.concs,{[cta+"_"+ym]:doc}); S.concEst=null; S.concNuevo=false; render();
-    await save("conciliaciones/"+cta+"_"+ym,doc); toast(lineas.length+" movimientos leídos del extracto");
+    await save("conciliaciones/"+cta+"_"+ym,doc); toast(lineas.length+" movimientos leídos del extracto"+(sinIA?" (algunos sin categoría: la IA no respondió)":""));
   }catch(e){ S.concEst={estado:"error",msg:(e&&e.code)?(e.code==="invalid_json"?"No pude interpretar la respuesta de la IA. Probá de nuevo; si sigue, subí el extracto en otro formato.":"Hubo un problema al leer el extracto ("+e.code+"). Probá de nuevo."):(e&&e.message)||"No pude leer el archivo."}; render(); }
 }
 function saveConc(doc){ S.concs=Object.assign({},S.concs,{[doc.cta+"_"+doc.ym]:doc}); render(); return save("conciliaciones/"+doc.cta+"_"+doc.ym,doc); }
