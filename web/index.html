@@ -1135,6 +1135,12 @@ ${p?`<<<\n${p}\n>>>`:"El extracto está en las imágenes adjuntas."}`,images.len
       if(!base.lineas.length) throw new Error("No encontré movimientos en ese archivo. ¿Es el extracto de la cuenta?");
       base.lineas.sort((a,b)=>a.f.localeCompare(b.f));
     }
+    // La propina de una app de delivery va junto con su compra (mismo día, misma app), como se carga a mano
+    { const pre=d=>norm(d).replace(/^cpra\s+|^compra\s+/,"").split("*")[0].trim(); const quitar=new Set();
+      base.lineas.forEach((l,i)=>{ if(l.m>=0||!/\*\s*propina/i.test(l.d)) return; const p=pre(l.d);
+        const cand=[i-1,i+1,i-2,i+2].map(j=>base.lineas[j]).find(o=>o&&o!==l&&!quitar.has(o)&&o.f===l.f&&o.m<0&&!/\*\s*propina/i.test(o.d)&&pre(o.d)===p);
+        if(cand){ cand.m=Math.round((cand.m+l.m)*100)/100; cand.d=(cand.d+" + propina").slice(0,80); quitar.add(l); } });
+      base.lineas=base.lineas.filter(l=>!quitar.has(l)); }
     // Los rendimientos diarios van juntos en una sola línea por mes
     const rend=base.lineas.filter(l=>l.m>0&&/rendimiento|intereses capitalizados/.test(norm(l.d)));
     let lineas=base.lineas.filter(l=>!rend.includes(l));
